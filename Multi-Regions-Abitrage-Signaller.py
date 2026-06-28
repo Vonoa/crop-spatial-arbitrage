@@ -4,6 +4,8 @@ import openmeteo_requests
 import requests_cache
 import time
 from retry_requests import retry
+from scipy import stats
+from scipy.optimize import curve_fit
 
 # ---------------------------------------------------------------------------
 # 0. EXCEL WORKBOOK — single source of truth for all config + data
@@ -53,10 +55,6 @@ def load_model_params(excel_path):
     }
 
     raw = pd.read_excel(excel_path, sheet_name="Model_Params", header=None)
-    # If the first row isn't actually data (i.e. looks like a header), drop it;
-    # otherwise (as in this workbook) row 0 IS data and got eaten as a header
-    # by a normal read_excel call, so reading header=None and using all rows
-    # is the safe path either way.
     raw.columns = ["Parameter", "Value"]
 
     loaded = {}
@@ -125,7 +123,7 @@ def fetch_location_history(lat, lon, max_retries=5):
         except openmeteo_requests.OpenMeteoRequestsError as e:
             msg = str(e)
             if "limit" in msg.lower() and attempt < max_retries - 1:
-                wait = 15 * (attempt + 1)  # 15s, 30s, 45s, 60s...
+                wait = 15 * (attempt + 1)
                 print(f"    ! Rate limited — waiting {wait}s before retry ({attempt + 1}/{max_retries})...")
                 time.sleep(wait)
             else:
@@ -148,7 +146,7 @@ def fetch_location_history(lat, lon, max_retries=5):
 
 
 # ---------------------------------------------------------------------------
-# 4. PER-LOCATION ANNUAL CSI SERIES (params now passed in, not hardcoded)
+# 4. PER-LOCATION ANNUAL CSI SERIES
 # ---------------------------------------------------------------------------
 def compute_annual_csi_series(loc_hist_df, params):
     heat_threshold = params["HEAT_THRESHOLD"]
@@ -195,7 +193,7 @@ def compute_annual_csi_series(loc_hist_df, params):
 
 
 # ---------------------------------------------------------------------------
-# 5. COMPOSITE CSI FOR ONE REGION (spatial-weight blend of its locations)
+# 5. COMPOSITE CSI FOR ONE REGION
 # ---------------------------------------------------------------------------
 def compute_region_composite_csi(region_name, region_cfg, params):
     per_location_series = {}
@@ -204,7 +202,7 @@ def compute_region_composite_csi(region_name, region_cfg, params):
         print(f"  [{region_name}] syncing {loc_name}...")
         hist_df = fetch_location_history(coords["lat"], coords["lon"])
         per_location_series[loc_name] = compute_annual_csi_series(hist_df, params)
-        time.sleep(2)  # courtesy pause to stay under the free-tier per-minute limit
+        time.sleep(2)
 
     csi_df = pd.DataFrame(per_location_series)
     weights = region_cfg["spatial_weights"]
@@ -213,29 +211,15 @@ def compute_region_composite_csi(region_name, region_cfg, params):
 
 
 # ---------------------------------------------------------------------------
-# 6. THE "GET ME THE LR LINE" FUNCTION
-#    Pure regression fit: feed it a CSI series + a Yield series, get back the
-#    trend line and CSI-sensitivity line. This is the bit that used to live
-#    only inside Wheather_SourcingV7.py — it's now a standalone, reusable
-#    function with no hidden state, so the Monte Carlo / forward script can
-#    call it too instead of duplicating the fit logic.
+# 6. LR LINE FIT + PREDICTION
 # ---------------------------------------------------------------------------
 def fit_csi_yield_line(composite_csi_series, region_yields):
-    """
-    Inputs:
-      composite_csi_series : Year-indexed Series of Composite_CSI
-      region_yields        : Year-indexed Series of Yield (same region)
-
-    Output: dict with the fitted trend line (Yield vs Year) and the
-    CSI-sensitivity line (Detrended_Yield vs CSI), plus enough info
-    (residual_std, train_years, holdout_year) to score a forecast against it.
-    """
     merged = pd.DataFrame({"CSI": composite_csi_series, "Yield": region_yields}).dropna()
     if len(merged) < 5:
         return {"Error": "Not enough overlapping CSI/yield years to fit a line"}
 
     years_sorted = sorted(merged.index)
-    holdout_year = years_sorted[-1]        # most recent year = out-of-sample test
+    holdout_year = years_sorted[-1]
     train_years = years_sorted[:-1]
 
     train = merged.loc[train_years]
@@ -249,10 +233,6 @@ def fit_csi_yield_line(composite_csi_series, region_yields):
     fitted_train = trend_slope * train.index.values + trend_intercept + (alpha + beta * train["CSI"].values)
     residual_std = np.std(train["Yield"].values - fitted_train)
 
-    # Isolate how much of the DETRENDED yield variance the CSI signal alone
-    # explains (mirrors the original Wheather_SourcingV7 diagnostic) — this is
-    # the number that actually tells you whether CSI is doing real work in
-    # this region, separate from the trend line's own explanatory power.
     csi_fitted_detrend = alpha + beta * train["CSI"].values
     ss_res_csi = np.sum((train_detrend - csi_fitted_detrend) ** 2)
     ss_tot_csi = np.sum((train_detrend - train_detrend.mean()) ** 2)
@@ -274,14 +254,90 @@ def fit_csi_yield_line(composite_csi_series, region_yields):
 
 
 def predict_yield_from_line(line_fit, year, csi_value):
-    """Apply an already-fitted line to any (year, CSI) pair -> predicted yield."""
     trend = line_fit["trend_slope"] * year + line_fit["trend_intercept"]
     shock = line_fit["alpha"] + line_fit["beta"] * csi_value
     return trend + shock
 
 
 # ---------------------------------------------------------------------------
-# 7. PER-REGION PREDICTION & TRADE SIGNAL (built on top of fit_csi_yield_line)
+# 6b. NON-LINEARITY DIAGNOSTIC (NEW)
+#     Linear vs quadratic (with F-test) vs Mitscherlich saturation curve,
+#     all fit on the same Year-detrended target fit_csi_yield_line() uses.
+# ---------------------------------------------------------------------------
+def mitscherlich(csi, y_max, k, csi0):
+    """Diminishing-returns response: shock size rises with CSI then flattens."""
+    return y_max * (1 - np.exp(-k * (csi - csi0)))
+
+
+def test_csi_nonlinearity(composite_csi_series, region_yields, region_name="region"):
+    merged = pd.DataFrame({"CSI": composite_csi_series, "Yield": region_yields}).dropna()
+    n = len(merged)
+    if n < 8:
+        return {"Error": f"Only {n} overlapping years — too few to test curvature reliably (need 8+)."}
+
+    years = merged.index.values.astype(float)
+    csi = merged["CSI"].values
+    yld = merged["Yield"].values
+
+    trend_slope, trend_intercept = np.polyfit(years, yld, 1)
+    detrend = yld - (trend_slope * years + trend_intercept)
+
+    # Model 1: linear
+    beta1, alpha1 = np.polyfit(csi, detrend, 1)
+    fitted1 = alpha1 + beta1 * csi
+    ss_res1 = np.sum((detrend - fitted1) ** 2)
+    ss_tot = np.sum((detrend - detrend.mean()) ** 2)
+    r2_linear = 1 - ss_res1 / ss_tot if ss_tot > 0 else np.nan
+
+    # Model 2: quadratic
+    coefs2 = np.polyfit(csi, detrend, 2)
+    fitted2 = np.polyval(coefs2, csi)
+    ss_res2 = np.sum((detrend - fitted2) ** 2)
+    r2_quad = 1 - ss_res2 / ss_tot if ss_tot > 0 else np.nan
+
+    # F-test: does quadratic earn its extra parameter?
+    df1 = 1
+    df2 = n - 3
+    if df2 > 0 and ss_res2 > 0:
+        f_stat = ((ss_res1 - ss_res2) / df1) / (ss_res2 / df2)
+        p_value = stats.f.sf(f_stat, df1, df2)
+    else:
+        f_stat, p_value = np.nan, np.nan
+
+    # Model 3: Mitscherlich saturation curve
+    r2_sat = np.nan
+    sat_params = None
+    try:
+        p0 = [detrend.max() - detrend.min(), 0.1, csi.min()]
+        sat_params, _ = curve_fit(mitscherlich, csi, detrend, p0=p0, maxfev=5000)
+        fitted3 = mitscherlich(csi, *sat_params)
+        ss_res3 = np.sum((detrend - fitted3) ** 2)
+        r2_sat = 1 - ss_res3 / ss_tot if ss_tot > 0 else np.nan
+    except RuntimeError:
+        pass
+
+    print(f"\n--- CSI non-linearity test: {region_name} (n={n} years) ---")
+    print(f"  Linear      R^2 = {r2_linear:.3f}")
+    print(f"  Quadratic   R^2 = {r2_quad:.3f}   (F={f_stat:.2f}, p={p_value:.3f})")
+    if sat_params is not None:
+        print(f"  Saturation  R^2 = {r2_sat:.3f}   (y_max={sat_params[0]:.3f}, k={sat_params[1]:.3f}, csi0={sat_params[2]:.3f})")
+    else:
+        print("  Saturation curve did not converge.")
+
+    if not np.isnan(p_value) and p_value < 0.05:
+        print(f"  -> Quadratic term IS significant (p={p_value:.3f}). Curvature looks real.")
+    else:
+        print(f"  -> Quadratic term NOT significant. Could be truly linear, or just underpowered.")
+
+    return {
+        "n_years": n, "r2_linear": r2_linear, "r2_quadratic": r2_quad,
+        "f_stat": f_stat, "p_value": p_value, "r2_saturation": r2_sat,
+        "saturation_params": sat_params,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. PER-REGION PREDICTION & TRADE SIGNAL
 # ---------------------------------------------------------------------------
 def analyze_region(region_name, composite_csi_series, region_yields, z_threshold):
     line_fit = fit_csi_yield_line(composite_csi_series, region_yields)
@@ -315,10 +371,6 @@ def analyze_region(region_name, composite_csi_series, region_yields, z_threshold
 
 # ---------------------------------------------------------------------------
 # 8. ONE-CALL CONVENIENCE ENTRYPOINT
-#    "Give me the LR line for region X" — pulls its location config + yield
-#    column from the workbook, builds the composite CSI from scratch (i.e.
-#    calls Open-Meteo), and fits the line. No need to run a separate sourcing
-#    script first; this is the sourcing step.
 # ---------------------------------------------------------------------------
 def get_region_regression(region_name, excel_path=EXCEL_PATH):
     params = load_model_params(excel_path)
@@ -355,6 +407,9 @@ if __name__ == "__main__":
         if region_name not in yields_df.columns:
             print(f"  ! No yield column found for '{region_name}' in the Yields sheet — skipping.")
             continue
+
+        # NEW: run the non-linearity diagnostic before the regression call
+        test_csi_nonlinearity(composite_csi, yields_df[region_name], region_name)
 
         result = analyze_region(region_name, composite_csi, yields_df[region_name], params["Z_THRESHOLD"])
         results.append(result)
