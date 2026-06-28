@@ -337,6 +337,53 @@ def test_csi_nonlinearity(composite_csi_series, region_yields, region_name="regi
 
 
 # ---------------------------------------------------------------------------
+# 6c. SERIAL CORRELATION DIAGNOSTIC (NEW)
+#     Checks whether CSI has real year-to-year persistence (drought years
+#     clustering) before deciding between i.i.d. resampling, AR(1)/block
+#     bootstrap, or a discrete Markov chain for the Monte Carlo.
+# ---------------------------------------------------------------------------
+def test_csi_autocorrelation(composite_csi_series, region_name="region"):
+    """
+    Lag-1 autocorrelation of the composite CSI series, plus a quick
+    significance check against the n-dependent threshold for "is this
+    likely real, not noise" (~1.96/sqrt(n) for a white-noise series).
+
+    Returns the autocorr value and a plain-language recommendation for
+    which Monte Carlo approach fits what was found.
+    """
+    series = composite_csi_series.dropna().sort_index()
+    n = len(series)
+    if n < 8:
+        return {"Error": f"Only {n} years — too few to assess autocorrelation reliably."}
+
+    rho1 = series.autocorr(lag=1)
+    # Approximate 95% significance band for autocorrelation of a white-noise
+    # series of length n (standard large-sample approximation: +/- 1.96/sqrt(n))
+    sig_band = 1.96 / np.sqrt(n)
+
+    print(f"\n--- CSI serial correlation: {region_name} (n={n} years) ---")
+    print(f"  Lag-1 autocorrelation = {rho1:.3f}   (95% noise band: +/-{sig_band:.3f})")
+
+    if abs(rho1) < sig_band:
+        verdict = "NONE"
+        print("  -> No meaningful persistence detected. Years behave roughly independently.")
+        print("     Plain i.i.d. resampling in the Monte Carlo is fine as-is — a Markov chain")
+        print("     or AR(1) would just be fitting structure to noise here.")
+    elif rho1 > 0:
+        verdict = "POSITIVE"
+        print("  -> Real positive persistence: stress years tend to cluster (e.g. multi-year")
+        print("     drought runs). i.i.d. resampling will UNDERSTATE tail risk. Worth adding")
+        print("     AR(1) or a block bootstrap (2-3 year blocks) to the Monte Carlo.")
+    else:
+        verdict = "NEGATIVE"
+        print("  -> Real negative persistence: stress years tend to alternate/mean-revert.")
+        print("     Less common agronomically — worth double-checking this isn't an artifact")
+        print("     of how the composite is built before acting on it.")
+
+    return {"n_years": n, "lag1_autocorr": rho1, "significance_band": sig_band, "verdict": verdict}
+
+
+# ---------------------------------------------------------------------------
 # 7. PER-REGION PREDICTION & TRADE SIGNAL
 # ---------------------------------------------------------------------------
 def analyze_region(region_name, composite_csi_series, region_yields, z_threshold):
@@ -400,6 +447,7 @@ if __name__ == "__main__":
         print(f"  {k} = {v}")
 
     results = []
+    autocorr_results = []
     for region_name, region_cfg in regions.items():
         print(f"\nBuilding composite CSI for region: {region_name}")
         composite_csi = compute_region_composite_csi(region_name, region_cfg, params)
@@ -410,6 +458,12 @@ if __name__ == "__main__":
 
         # NEW: run the non-linearity diagnostic before the regression call
         test_csi_nonlinearity(composite_csi, yields_df[region_name], region_name)
+
+        # NEW: check serial correlation -> informs Monte Carlo design choice
+        autocorr_results.append({
+            "Region": region_name,
+            **test_csi_autocorrelation(composite_csi, region_name)
+        })
 
         result = analyze_region(region_name, composite_csi, yields_df[region_name], params["Z_THRESHOLD"])
         results.append(result)
@@ -427,3 +481,17 @@ if __name__ == "__main__":
     weak = summary[summary["CSI_R2"] < 0.15] if "CSI_R2" in summary.columns else pd.DataFrame()
     if len(weak) > 0:
         print(f"\nWeak-signal regions this run: {', '.join(weak['Region'].tolist())}")
+
+    print("\n" + "=" * 90)
+    print("                 CSI SERIAL CORRELATION — MONTE CARLO DESIGN GUIDANCE")
+    print("=" * 90)
+    autocorr_summary = pd.DataFrame(autocorr_results)
+    print(autocorr_summary.to_string(index=False))
+    print("=" * 90)
+    positive = autocorr_summary[autocorr_summary.get("verdict", pd.Series(dtype=str)) == "POSITIVE"] if len(autocorr_summary) else pd.DataFrame()
+    if len(positive) > 0:
+        print(f"\nRegions with real positive persistence: {', '.join(positive['Region'].tolist())}")
+        print("-> For these, use AR(1) or block-bootstrap resampling in the Monte Carlo, not i.i.d.")
+    else:
+        print("\nNo region showed significant persistence — i.i.d. resampling is fine everywhere.")
+        print("A discrete Markov chain would not be adding real structure here.")
