@@ -12,7 +12,10 @@ from scipy.optimize import curve_fit
 #    Expected sheets:
 #      Locations    -> Region, Location_Name, Latitude, Longitude, Weight
 #      Yields       -> Year, <one column per Region>
-#      Model_Params -> Parameter, Value
+#      Model_Params -> Region, HEAT_THRESHOLD, ALPHA_DROUGHT, RAMULARIA_LAG, Z_THRESHOLD
+#                       (one row per Region; a row of (0,0,0) on the first
+#                       three columns is treated as "uncalibrated" and falls
+#                       back to the fallback_region's values)
 # ---------------------------------------------------------------------------
 EXCEL_PATH = "Locations_Yields_Model_Param.xlsx"   # <-- point this at your workbook
 
@@ -40,32 +43,51 @@ def continuous_pathogen_gamma(progress):
 # ---------------------------------------------------------------------------
 # 2. LOAD EVERYTHING FROM THE WORKBOOK
 # ---------------------------------------------------------------------------
-def load_model_params(excel_path):
-    """Model_Params sheet: Parameter, Value -> dict with defaults as fallback.
-    Tolerant of a missing header row (reads positionally instead) and of
-    known typos in the Parameter column (e.g. 'Z_THRESHOL')."""
-    defaults = {
-        "HEAT_THRESHOLD": 18.0,
-        "ALPHA_DROUGHT": 0.012,
-        "RAMULARIA_LAG": 7,
-        "Z_THRESHOLD": 0.75,
-    }
-    TYPO_MAP = {
-        "Z_THRESHOL": "Z_THRESHOLD",
-    }
+def load_model_params(excel_path, fallback_region="Eastern"):
+    """Model_Params sheet (per-region grid):
+        Region, HEAT_THRESHOLD, ALPHA_DROUGHT, RAMULARIA_LAG, Z_THRESHOLD
+    -> {Region: {"HEAT_THRESHOLD": ..., "ALPHA_DROUGHT": ..., "RAMULARIA_LAG": ..., "Z_THRESHOLD": ...}}
 
-    raw = pd.read_excel(excel_path, sheet_name="Model_Params", header=None)
-    raw.columns = ["Parameter", "Value"]
+    Tolerant of the 'Reigon' column typo and the 'Z_THRESHOL' column typo.
 
-    loaded = {}
-    for _, row in raw.iterrows():
-        key = str(row["Parameter"]).strip()
-        key = TYPO_MAP.get(key, key)
-        loaded[key] = row["Value"]
+    A row where HEAT_THRESHOLD / ALPHA_DROUGHT / RAMULARIA_LAG are all 0 is
+    treated as "not yet calibrated" (these are physically nonsensical at 0 —
+    e.g. ALPHA_DROUGHT=0 zeroes the entire drought term, HEAT_THRESHOLD=0
+    means any temp above freezing counts as heat stress) rather than a real
+    value, and falls back to fallback_region's row with a warning. This
+    stops half-filled calibration rows from silently producing garbage CSI.
+    """
+    df = pd.read_excel(excel_path, sheet_name="Model_Params")
+    df.columns = [str(c).strip() for c in df.columns]
+    df = df.rename(columns={"Reigon": "Region", "Z_THRESHOL": "Z_THRESHOLD"})
 
-    defaults.update(loaded)
-    defaults["RAMULARIA_LAG"] = int(defaults["RAMULARIA_LAG"])
-    return defaults
+    required = ["Region", "HEAT_THRESHOLD", "ALPHA_DROUGHT", "RAMULARIA_LAG", "Z_THRESHOLD"]
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise ValueError(f"Model_Params sheet is missing column(s) {missing}. Found: {list(df.columns)}")
+
+    rows = {str(r.Region).strip(): r for r in df.itertuples(index=False)}
+    if fallback_region not in rows:
+        raise ValueError(f"fallback_region '{fallback_region}' not found in Model_Params. Available: {list(rows)}")
+
+    fallback_row = rows[fallback_region]
+    region_params = {}
+    for region, row in rows.items():
+        uncalibrated = (row.HEAT_THRESHOLD == 0 and row.ALPHA_DROUGHT == 0 and row.RAMULARIA_LAG == 0)
+        source_row = fallback_row if uncalibrated else row
+
+        if uncalibrated and region != fallback_region:
+            print(f"  ! '{region}' has placeholder (0,0,0) stress params — not yet calibrated. "
+                  f"Falling back to '{fallback_region}' values until you run the calibration script.")
+
+        region_params[region] = {
+            "HEAT_THRESHOLD": float(source_row.HEAT_THRESHOLD),
+            "ALPHA_DROUGHT": float(source_row.ALPHA_DROUGHT),
+            "RAMULARIA_LAG": int(source_row.RAMULARIA_LAG),
+            "Z_THRESHOLD": float(row.Z_THRESHOLD),  # Z_THRESHOLD is never a placeholder-0 case
+        }
+
+    return region_params
 
 
 def load_region_config(excel_path):
@@ -420,7 +442,7 @@ def analyze_region(region_name, composite_csi_series, region_yields, z_threshold
 # 8. ONE-CALL CONVENIENCE ENTRYPOINT
 # ---------------------------------------------------------------------------
 def get_region_regression(region_name, excel_path=EXCEL_PATH):
-    params = load_model_params(excel_path)
+    all_params = load_model_params(excel_path)
     regions = load_region_config(excel_path)
     yields_df = load_regional_yields(excel_path)
 
@@ -428,8 +450,11 @@ def get_region_regression(region_name, excel_path=EXCEL_PATH):
         raise ValueError(f"'{region_name}' not found in Locations sheet. Available: {list(regions)}")
     if region_name not in yields_df.columns:
         raise ValueError(f"'{region_name}' not found in Yields sheet. Available: {list(yields_df.columns)}")
+    if region_name not in all_params:
+        raise ValueError(f"'{region_name}' not found in Model_Params sheet. Available: {list(all_params)}")
 
-    composite_csi = compute_region_composite_csi(region_name, regions[region_name], params)
+    region_params = all_params[region_name]
+    composite_csi = compute_region_composite_csi(region_name, regions[region_name], region_params)
     return fit_csi_yield_line(composite_csi, yields_df[region_name])
 
 
@@ -438,19 +463,24 @@ def get_region_regression(region_name, excel_path=EXCEL_PATH):
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     print(f"Loading config and data from {EXCEL_PATH} ...")
-    params = load_model_params(EXCEL_PATH)
+    all_params = load_model_params(EXCEL_PATH)
     regions = load_region_config(EXCEL_PATH)
     yields_df = load_regional_yields(EXCEL_PATH)
 
-    print("\nModel parameters in use:")
-    for k, v in params.items():
-        print(f"  {k} = {v}")
+    print("\nModel parameters in use (per region):")
+    params_table = pd.DataFrame(all_params).T
+    print(params_table.to_string())
 
     results = []
     autocorr_results = []
     for region_name, region_cfg in regions.items():
+        if region_name not in all_params:
+            print(f"\n! No Model_Params row for '{region_name}' — skipping.")
+            continue
+        region_params = all_params[region_name]
+
         print(f"\nBuilding composite CSI for region: {region_name}")
-        composite_csi = compute_region_composite_csi(region_name, region_cfg, params)
+        composite_csi = compute_region_composite_csi(region_name, region_cfg, region_params)
 
         if region_name not in yields_df.columns:
             print(f"  ! No yield column found for '{region_name}' in the Yields sheet — skipping.")
@@ -465,7 +495,7 @@ if __name__ == "__main__":
             **test_csi_autocorrelation(composite_csi, region_name)
         })
 
-        result = analyze_region(region_name, composite_csi, yields_df[region_name], params["Z_THRESHOLD"])
+        result = analyze_region(region_name, composite_csi, yields_df[region_name], region_params["Z_THRESHOLD"])
         results.append(result)
 
     summary = pd.DataFrame(results)
