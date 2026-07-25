@@ -1,0 +1,24 @@
+# Core
+numpy
+pandas
+scipy
+scikit-learn
+
+# Models
+xgboost
+shap
+
+# Weather data ingestion (Open-Meteo)
+openmeteo-requests
+requests-cache
+retry-requests
+
+# I/O
+openpyxl
+
+# Plotting
+matplotlib
+seaborn
+
+# Notebooks
+jupyter
