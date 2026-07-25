@@ -1,0 +1,28 @@
+# ---- Environments ----
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+
+# ---- Jupyter ----
+.ipynb_checkpoints/
+*-checkpoint.ipynb
+
+# ---- Regenerable caches (weather API pulls + built panels) ----
+# Everything in cache/ is rebuilt by Part A on first run. Safe to delete.
+cache/*
+!cache/README.md
+*.sqlite
+*.npz
+
+# ---- Model training artifacts ----
+catboost_info/
+
+# ---- Local / personal files, never pushed ----
+_private/
+
+# ---- OS ----
+.DS_Store
+Thumbs.db
+desktop.ini
