@@ -1,3 +1,5 @@
+# I AM CURRENTLY CREATING THE REPORTS AND PAPERS TO GO WITH THIS WORK - APOLGOIES
+
 # Multi-Region Barley Spatial Arbitrage Signal
 
 Predicting regional spring-barley yield deviations from weather data, and testing whether
