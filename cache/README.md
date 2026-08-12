@@ -11,6 +11,8 @@ the current notebooks need; the first rebuild is slow but resumable.
 | --- | --- | --- |
 | `panel_cache_uk_fr_scot_de.npz` | Parts A, B, C, D | **Live** — the current 4-country panel |
 | `panel_cache_uk.npz` | Part A | Live (UK-only intermediate) |
+| `partC_param_cost.json` | Part C | **Live** -- resumable cache of the parameter-cost noise control. |
+| `partC_permutation_null.json` | Part C | **Live** -- resumable cache of the permutation-null draws. Delete to force a full re-run (~25 min). |
 | `weather_cache.sqlite` | Part A | Live — Open-Meteo request cache |
 | `panel_cache_uk_fr_scot.npz` | — | Stale, from the UK+FR build |
 | `panel_cache_uk_fr_scot_ukfr.npz` | — | Stale, from the UK+FR build |
