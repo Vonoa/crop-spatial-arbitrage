@@ -25,9 +25,10 @@ its own null and is excluded from the trade.
 
 | Path | Contents |
 | --- | --- |
-| [`notebooks/`](notebooks) | The four current notebooks — Parts A, B, C, D. Start here. |
+| [`notebooks/`](notebooks) | The current notebooks — Parts B, C, D and the write-up. Start here. (Part A lives in [`archive/`](archive).) |
 | [`data/`](data) | Region coordinates, yield series and model parameters (`.xlsx`) |
 | [`results/`](results) | Out-of-fold fold results, backtests, sweeps (`.csv`) and figures |
+| [`docs/`](docs) | Paper outlines and the derivations behind Paper 1 |
 | [`diagnostics/`](diagnostics) | Standalone leakage, permutation and null-model probes |
 | [`archive/`](archive) | Every earlier approach, with a README per stage explaining why it was abandoned |
 | `cache/` | Weather API pulls and built panels. Regenerable, git-ignored, safe to delete. |
