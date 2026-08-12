@@ -22,6 +22,9 @@ catboost_info/
 # ---- Local / personal files, never pushed ----
 _private/
 
+# ---- Quarantined for deletion, never pushed ----
+_bin/
+
 # ---- OS ----
 .DS_Store
 Thumbs.db
