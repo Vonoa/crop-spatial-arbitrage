@@ -10,7 +10,7 @@ from scipy.stats import spearmanr
 import matplotlib; matplotlib.use("Agg")
 import xgboost as xgb
 
-nb=json.load(open("partc.ipynb"))
+nb=json.load(open("notebooks/PartC_InSeason_Cutoff_Study_FR_DE.ipynb"))
 cc=[(i,"".join(c["source"])) for i,c in enumerate(nb["cells"]) if c["cell_type"]=="code"]
 ns={"__name__":"__main__","display":print}
 for i,src in cc:

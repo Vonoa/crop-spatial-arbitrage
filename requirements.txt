@@ -1,24 +1,32 @@
+# Multi-region barley spatial arbitrage signal
+#
+# Floors are the versions the pipeline was actually built and run against
+# (from the committed .venv). Not independently verified bit-identical across
+# environments the way crack-spread-regime's are, since the weather panel
+# itself is not committed and is re-pulled from the Open-Meteo API on each
+# run.
+
 # Core
-numpy
-pandas
-scipy
-scikit-learn
+numpy>=2.4
+pandas>=3.0
+scipy>=1.18
+scikit-learn>=1.9
 
 # Models
-xgboost
-shap
+xgboost>=3.3
+shap>=0.52
 
 # Weather data ingestion (Open-Meteo)
-openmeteo-requests
-requests-cache
-retry-requests
+openmeteo-requests>=1.7
+requests-cache>=1.3
+retry-requests>=2.0
 
 # I/O
-openpyxl
+openpyxl>=3.1
 
 # Plotting
-matplotlib
-seaborn
+matplotlib>=3.11
+seaborn>=0.13
 
 # Notebooks
-jupyter
+jupyter>=1.0
